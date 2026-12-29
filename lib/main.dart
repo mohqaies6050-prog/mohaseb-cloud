@@ -324,7 +324,7 @@ class _DashboardSummary extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final balance = engine.accountModels
+    final balance = engine.accounts
         .where(
           (account) =>
               account.category == 'CASHBOX' &&
@@ -1726,6 +1726,17 @@ Widget _numberInput(TextEditingController controller, String label) =>
       keyboardType: const TextInputType.numberWithOptions(decimal: true),
       decoration: InputDecoration(labelText: label),
     );
+
+Widget _editNumber(TextEditingController controller, String label) =>
+    _numberInput(controller, label);
+
+IconData _accountIcon(String category) => switch (category) {
+      'CUSTOMERS' => Icons.people_alt_outlined,
+      'SUPPLIERS' => Icons.factory_outlined,
+      'CASHBOX' => Icons.account_balance_wallet_outlined,
+      'EXPENSES' => Icons.money_off_csred_outlined,
+      _ => Icons.folder_outlined,
+    };
 
 String _docTypeName(String type) => switch (type) {
       'sale' => 'فاتورة مبيعات',

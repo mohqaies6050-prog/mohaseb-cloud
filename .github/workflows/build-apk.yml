@@ -15,7 +15,7 @@ jobs:
         with:
           flutter-version: '3.24.0'
           channel: stable
-      - run: flutter create . --platforms=android
+      - run: flutter create . --project-name mohaseb_cloud --platforms=android
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter build apk --release

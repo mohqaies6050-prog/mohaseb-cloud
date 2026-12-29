@@ -449,7 +449,14 @@ class BusinessData extends ChangeNotifier {
   Future<void> sync() async {
     if (syncing) return;
     final endpoint = (settings['cloudUrl'] as String? ?? '').trim();
-    if (endpoint.isEmpty) return;
+    if (endpoint.isEmpty) {
+      if (online || syncError != null) {
+        online = false;
+        syncError = null;
+        notifyListeners();
+      }
+      return;
+    }
     syncing = true;
     syncError = null;
     notifyListeners();
@@ -2676,6 +2683,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 8),
           OutlinedButton.icon(
             onPressed: () async {
+              if ((widget.store.settings['cloudUrl'] as String? ?? '')
+                  .isEmpty) {
+                _message('أدخل رابط خادم المزامنة أولًا.');
+                return;
+              }
               await widget.store.sync();
               if (mounted) {
                 _message(

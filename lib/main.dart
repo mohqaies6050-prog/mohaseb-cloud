@@ -535,11 +535,9 @@ class BusinessData extends ChangeNotifier {
       const JsonEncoder.withIndent('  ').convert(payload),
       flush: true,
     );
-    await SharePlus.instance.share(
-      ShareParams(
-        text: 'نسخة احتياطية لنظام محاسب برو',
-        files: [XFile(file.path)],
-      ),
+    await Share.shareXFiles(
+      [XFile(file.path)],
+      text: 'نسخة احتياطية لنظام محاسب برو',
     );
   }
 

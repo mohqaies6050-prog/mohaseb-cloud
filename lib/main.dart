@@ -111,6 +111,7 @@ class BusinessUser {
   final String exchangePrefix;
 
   bool get isAdmin => role == UserRole.admin;
+  bool get isDistributor => role == UserRole.distributor;
 }
 
 class BusinessData extends ChangeNotifier {
@@ -2923,18 +2924,28 @@ Future<Uint8List> _arabicStatementPdf(
         final x = width - (column + 1) * cellWidth;
         if (rowIndex.isEven) {
           canvas.drawRect(
-            ui.Rect.fromLTWH(x, y, cellWidth, rowHeight),
+            ui.Rect.fromLTWH(
+              x,
+              y.toDouble(),
+              cellWidth,
+              rowHeight.toDouble(),
+            ),
             ui.Paint()..color = const Color(0xFFF7F9FB),
           );
         }
         canvas.drawRect(
-          ui.Rect.fromLTWH(x, y + rowHeight - 1, cellWidth, 1),
+          ui.Rect.fromLTWH(
+            x,
+            (y + rowHeight - 1).toDouble(),
+            cellWidth,
+            1,
+          ),
           ui.Paint()..color = const Color(0xFFD8E0E7),
         );
         drawText(
           column < row.length ? row[column] : '',
           x,
-          y + 15,
+          (y + 15).toDouble(),
           cellWidth,
           fontSize: 17,
           bold: false,

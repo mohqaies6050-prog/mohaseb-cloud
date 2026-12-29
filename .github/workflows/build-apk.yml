@@ -21,8 +21,63 @@ jobs:
           channel: stable
       - run: rm -rf android
       - run: flutter create . --platforms=android
+      - name: Configure Android SDK and package visibility
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          gradle_file = Path("android/app/build.gradle.kts")
+          if not gradle_file.exists():
+              gradle_file = Path("android/app/build.gradle")
+          if not gradle_file.exists():
+              raise SystemExit("Generated Android app Gradle file was not found.")
+
+          gradle = gradle_file.read_text()
+          for setting, value in (
+              ("compileSdk(?:Version)?", "35"),
+              ("targetSdk(?:Version)?", "35"),
+              ("minSdk(?:Version)?", "23"),
+          ):
+              pattern = re.compile(
+                  rf"(?m)^(\s*){setting}(?:\s*=\s*|\s+).+$"
+              )
+              gradle, count = pattern.subn(
+                  lambda match: f"{match.group(1)}{setting.split('(?:')[0]} = {value}",
+                  gradle,
+              )
+              if count != 1:
+                  raise SystemExit(
+                      f"Expected one {setting} setting, found {count}."
+                  )
+          gradle_file.write_text(gradle)
+
+          manifest_file = Path("android/app/src/main/AndroidManifest.xml")
+          manifest = manifest_file.read_text()
+          if "<queries>" not in manifest:
+              queries = """    <queries>
+                  <intent>
+                      <action android:name="android.intent.action.VIEW" />
+                      <data android:scheme="https" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.SENDTO" />
+                      <data android:scheme="sms" />
+                  </intent>
+              </queries>
+          """
+              manifest, count = re.subn(
+                  r"(<manifest\b[^>]*>)",
+                  rf"\1\n{queries}",
+                  manifest,
+                  count=1,
+              )
+              if count != 1:
+                  raise SystemExit("Could not add package visibility queries.")
+              manifest_file.write_text(manifest)
+          PY
       - run: flutter pub get
-      - run: flutter build apk --release
+      - run: flutter build apk --release --no-tree-shake-icons
       - uses: actions/upload-artifact@v4
         with:
           name: mohaseb-cloud-apk

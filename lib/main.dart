@@ -10,15 +10,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:http/http.dart' as http;
 import 'package:image/image.dart' as img;
+import 'package:path_provider/path_provider.dart';
 import 'package:pdf/pdf.dart' show PdfPageFormat;
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const _blue = Color(0xFF0D63A5);
 const _databaseKey = 'mohaseb_v6_database';
+const _version = '18.0 Ultimate';
 const _legacyInvoicesKey = 'mohaseb_invoices_v1';
 const _currencies = <String, String>{
   'YER_OLD': 'ريال يمني قديم',
@@ -120,6 +123,10 @@ class BusinessData extends ChangeNotifier {
   final SharedPreferences _preferences;
   final List<Map<String, dynamic>> documents = [];
   final List<Map<String, dynamic>> products = [];
+  final List<Map<String, dynamic>> customers = [];
+  final List<Map<String, dynamic>> accounts = [];
+  final List<Map<String, dynamic>> notifications = [];
+  final Map<String, Map<String, dynamic>> syncRegistry = {};
   final Map<String, dynamic> settings = {
     'managerPhone': '',
     'cloudUrl': '',
@@ -147,6 +154,18 @@ class BusinessData extends ChangeNotifier {
       }
       result.documents.addAll(_mapList(decoded['documents']));
       result.products.addAll(_mapList(decoded['products']));
+      result.customers.addAll(_mapList(decoded['customers']));
+      result.accounts.addAll(_mapList(decoded['accounts']));
+      result.notifications.addAll(_mapList(decoded['notifications']));
+      final registry = decoded['syncRegistry'];
+      if (registry is Map) {
+        for (final entry in registry.entries) {
+          if (entry.value is Map) {
+            result.syncRegistry[entry.key.toString()] =
+                Map<String, dynamic>.from(entry.value as Map);
+          }
+        }
+      }
       final savedOperations = decoded['pendingOperations'];
       if (savedOperations is List) {
         result.pendingOperations.addAll(_mapList(savedOperations));
@@ -294,6 +313,10 @@ class BusinessData extends ChangeNotifier {
       jsonEncode({
         'documents': documents,
         'products': products,
+        'customers': customers,
+        'accounts': accounts,
+        'notifications': notifications,
+        'syncRegistry': syncRegistry,
         'settings': settings,
         'pendingOperations': pendingOperations,
         'sequences': sequences,
@@ -339,6 +362,11 @@ class BusinessData extends ChangeNotifier {
       throw StateError(
           'لا يملك هذا المستخدم صلاحية الوصول إلى هذا المخزن أو الصندوق.');
     }
+    final duplicateId = document['id'] as String;
+    if (documents.any((item) => item['id'] == duplicateId) ||
+        syncRegistry.containsKey(duplicateId)) {
+      throw StateError('تم تسجيل هذه العملية مسبقًا ولا يسمح بتكرارها.');
+    }
     document['hash'] = _documentHash(document);
     documents.insert(0, document);
     final operation = {
@@ -346,6 +374,17 @@ class BusinessData extends ChangeNotifier {
       'entity': 'document',
       'data': document,
     };
+    syncRegistry[document['id'] as String] = {
+      'synced': false,
+      'at': document['createdAt'],
+      'hash': document['hash'],
+    };
+    notifications.insert(0, {
+      'title': _documentName(document['type'] as String? ?? ''),
+      'body': '${document['number']} — ${document['userName']}',
+      'time': document['createdAt'],
+      'read': false,
+    });
     pendingOperations.add(operation);
     try {
       await _persist();
@@ -401,6 +440,107 @@ class BusinessData extends ChangeNotifier {
       rethrow;
     }
     notifyListeners();
+  }
+
+  Future<void> saveCustomer(Map<String, dynamic> customer) async {
+    final index = customers.indexWhere((item) => item['id'] == customer['id']);
+    if (index < 0) {
+      customers.add(customer);
+    } else {
+      customers[index] = customer;
+    }
+    await _persist();
+    notifyListeners();
+  }
+
+  double customerBalance(String customerId, String currency) {
+    var balance = 0.0;
+    for (final account in accounts) {
+      if (account['customerId'] == customerId &&
+          account['currency'] == currency) {
+        balance += (account['amount'] as num?)?.toDouble() ?? 0;
+      }
+    }
+    return balance;
+  }
+
+  Future<void> addAccountEntry(Map<String, dynamic> entry) async {
+    final customerId = entry['customerId'] as String;
+    final customer =
+        customers.where((item) => item['id'] == customerId).firstOrNull;
+    if (customer == null) throw StateError('العميل غير موجود.');
+    accounts.insert(0, entry);
+    final documentId = 'account-${DateTime.now().microsecondsSinceEpoch}';
+    final document = <String, dynamic>{
+      'id': documentId,
+      'number': entry['number'],
+      'type': 'account',
+      'userId': entry['userId'],
+      'userName': entry['userName'],
+      'warehouse': entry['warehouse'],
+      'cashbox': entry['cashbox'],
+      'createdAt': entry['createdAt'],
+      'amount': (entry['amount'] as num).toDouble().abs(),
+      'currency': entry['currency'],
+      'description': entry['description'],
+      'lines': const [],
+      'cashEntries': const [],
+      'stockEntries': const [],
+    };
+    document['hash'] = _documentHash(document);
+    documents.insert(0, document);
+    final operation = <String, dynamic>{
+      'id': documentId,
+      'entity': 'document',
+      'data': document,
+    };
+    pendingOperations.add(operation);
+    syncRegistry[documentId] = {
+      'synced': false,
+      'at': entry['createdAt'],
+      'hash': document['hash'],
+    };
+    notifications.insert(0, {
+      'title': 'حركة حساب عميل',
+      'body': '${customer['name']} — ${entry['description']}',
+      'time': entry['createdAt'],
+      'read': false,
+    });
+    await _persist();
+    notifyListeners();
+    unawaited(sync());
+  }
+
+  Future<void> exportBackup() async {
+    final payload = {
+      'version': _version,
+      'exportedAt': DateTime.now().toIso8601String(),
+      'state': {
+        'documents': documents,
+        'products': products,
+        'customers': customers,
+        'accounts': accounts,
+        'notifications': notifications,
+        'settings': settings,
+        'pendingOperations': pendingOperations,
+        'sequences': sequences,
+        'syncRegistry': syncRegistry,
+        'cursor': cursor,
+      },
+    };
+    final directory = await getTemporaryDirectory();
+    final file = File(
+        '${directory.path}/mohaseb_v18_${DateTime.now().millisecondsSinceEpoch}.json');
+    await file.writeAsString(
+      const JsonEncoder.withIndent('  ').convert(payload),
+      flush: true,
+    );
+    await SharePlus.instance.share(
+      ShareParams(
+        text: 'نسخة احتياطية لنظام محاسب برو',
+        files: [XFile(file.path)],
+      ),
+    );
   }
 
   Future<void> saveRates(Map<String, double> rates) async {
@@ -500,6 +640,10 @@ class BusinessData extends ChangeNotifier {
       pendingOperations.removeWhere(
         (operation) => acceptedIds.contains(operation['id']),
       );
+      for (final id in acceptedIds) {
+        final record = syncRegistry[id];
+        if (record != null) record['synced'] = true;
+      }
       final changes = decoded['changes'];
       if (changes is List) {
         for (final change in changes.whereType<Map<String, dynamic>>()) {
@@ -566,7 +710,10 @@ class MohasebApp extends StatelessWidget {
         appBarTheme: const AppBarTheme(
           backgroundColor: _blue,
           foregroundColor: Colors.white,
+          elevation: 0,
+          centerTitle: false,
         ),
+        scaffoldBackgroundColor: const Color(0xFFF4F7FB),
         useMaterial3: true,
       ),
       home: Directionality(
@@ -606,43 +753,111 @@ class LoginScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('اختيار المستخدم')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          const Text(
-            'اختر ملف العمل',
-            style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF0D63A5), Color(0xFF163B63), Color(0xFFF4F7FB)],
+            stops: [0, 0.42, 0.43],
           ),
-          const SizedBox(height: 8),
-          const Text('يُقيّد كل موزع بمخزنه وصندوقه وتسلسله الخاص.'),
-          const SizedBox(height: 16),
-          for (final user in _users)
-            Card(
-              child: ListTile(
-                leading: CircleAvatar(
-                  backgroundColor: _blue,
-                  foregroundColor: Colors.white,
-                  child: Text(user.id),
-                ),
-                title: Text(user.name),
-                subtitle: Text(
-                  '${user.warehouse} · ${user.cashbox} · ${user.salesPrefix}',
-                ),
-                trailing: const Icon(Icons.chevron_left),
-                onTap: () => Navigator.of(context).pushReplacement(
-                  MaterialPageRoute<void>(
-                    builder: (_) => HomeScreen(store: store, user: user),
+        ),
+        child: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(18, 28, 18, 18),
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.water_drop_rounded, color: Colors.white, size: 34),
+                  SizedBox(width: 10),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'محاسب برو',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 24,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      Text(
+                        '$_version · الماء والتوزيع',
+                        style: TextStyle(color: Colors.white70),
+                      ),
+                    ],
                   ),
+                ],
+              ),
+              const SizedBox(height: 30),
+              const Text(
+                'اختر ملف العمل',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
                 ),
               ),
-            ),
-          const SizedBox(height: 8),
-          const Text(
-            'الملفات محلية على هذا الجهاز. اربط خادمًا موثوقًا من إعدادات المدير لمزامنة البيانات.',
-            style: TextStyle(color: Colors.black54),
+              const SizedBox(height: 10),
+              for (final user in _users)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(16),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x16000000),
+                        blurRadius: 12,
+                        offset: Offset(0, 5),
+                      ),
+                    ],
+                  ),
+                  child: ListTile(
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    leading: Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: _blue.withOpacity(0.11),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Center(
+                        child: Text(
+                          user.id,
+                          style: const TextStyle(
+                            color: _blue,
+                            fontWeight: FontWeight.w900,
+                            fontSize: 18,
+                          ),
+                        ),
+                      ),
+                    ),
+                    title: Text(
+                      user.name,
+                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                    subtitle: Text(
+                      '${user.warehouse}\n${user.cashbox} · ${user.salesPrefix}',
+                    ),
+                    isThreeLine: true,
+                    trailing: const CircleAvatar(
+                      radius: 16,
+                      backgroundColor: Color(0xFFEAF2F8),
+                      child: Icon(Icons.arrow_back_ios_new,
+                          size: 15, color: _blue),
+                    ),
+                    onTap: () => Navigator.of(context).pushReplacement(
+                      MaterialPageRoute<void>(
+                        builder: (_) => HomeScreen(store: store, user: user),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -782,6 +997,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   icon: Icons.account_balance_wallet_outlined,
                   onTap: () => _open(
                     CashboxesScreen(store: store, user: user),
+                  ),
+                ),
+                _HomeCard(
+                  title: 'العملاء والحسابات',
+                  icon: Icons.people_alt_outlined,
+                  onTap: () => _open(
+                    CustomersScreen(store: store, user: user),
+                  ),
+                ),
+                _HomeCard(
+                  title:
+                      'الإشعارات (${store.notifications.where((item) => item['read'] != true).length})',
+                  icon: Icons.notifications_none_rounded,
+                  onTap: () => _open(
+                    NotificationsScreen(store: store),
                   ),
                 ),
                 if (user.isAdmin)
@@ -2260,6 +2490,418 @@ class _StockScreenState extends State<StockScreen> {
   }
 }
 
+class NotificationsScreen extends StatefulWidget {
+  const NotificationsScreen({super.key, required this.store});
+
+  final BusinessData store;
+
+  @override
+  State<NotificationsScreen> createState() => _NotificationsScreenState();
+}
+
+class _NotificationsScreenState extends State<NotificationsScreen> {
+  @override
+  void initState() {
+    super.initState();
+    widget.store.addListener(_storeChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.store.removeListener(_storeChanged);
+    super.dispose();
+  }
+
+  void _storeChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _markAll() async {
+    for (final item in widget.store.notifications) {
+      item['read'] = true;
+    }
+    await widget.store._persist();
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = widget.store.notifications;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('الإشعارات'),
+        actions: [
+          if (items.isNotEmpty)
+            TextButton(
+              onPressed: _markAll,
+              child: const Text(
+                'تحديد الكل مقروء',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+        ],
+      ),
+      body: items.isEmpty
+          ? const Center(child: Text('لا توجد إشعارات جديدة'))
+          : ListView.builder(
+              padding: const EdgeInsets.all(10),
+              itemCount: items.length,
+              itemBuilder: (context, index) {
+                final item = items[index];
+                final unread = item['read'] != true;
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  color: unread ? const Color(0xFFF1F7FC) : Colors.white,
+                  child: ListTile(
+                    leading: CircleAvatar(
+                      backgroundColor: unread ? _blue : const Color(0xFFE3EAF0),
+                      foregroundColor: unread ? Colors.white : Colors.black54,
+                      child: const Icon(Icons.notifications),
+                    ),
+                    title: Text(
+                      item['title'] as String? ?? '',
+                      style: TextStyle(
+                        fontWeight:
+                            unread ? FontWeight.bold : FontWeight.normal,
+                      ),
+                    ),
+                    subtitle: Text(item['body'] as String? ?? ''),
+                    trailing: Text(
+                      _dateText(item['time'] as String? ?? ''),
+                      style: const TextStyle(
+                        color: Colors.black54,
+                        fontSize: 11,
+                      ),
+                    ),
+                    onTap: () {
+                      item['read'] = true;
+                      widget.store._persist();
+                      setState(() {});
+                    },
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+
+class CustomersScreen extends StatefulWidget {
+  const CustomersScreen({super.key, required this.store, required this.user});
+
+  final BusinessData store;
+  final BusinessUser user;
+
+  @override
+  State<CustomersScreen> createState() => _CustomersScreenState();
+}
+
+class _CustomersScreenState extends State<CustomersScreen> {
+  final _name = TextEditingController();
+  final _phone = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.store.addListener(_storeChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.store.removeListener(_storeChanged);
+    _name.dispose();
+    _phone.dispose();
+    super.dispose();
+  }
+
+  void _storeChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _addCustomer() async {
+    final name = _name.text.trim();
+    if (name.isEmpty) {
+      _message('أدخل اسم العميل.');
+      return;
+    }
+    final customer = <String, dynamic>{
+      'id': 'customer-${DateTime.now().microsecondsSinceEpoch}',
+      'name': name,
+      'phone': _phone.text.trim(),
+      'ownerId': widget.user.id,
+      'createdAt': DateTime.now().toIso8601String(),
+    };
+    await widget.store.saveCustomer(customer);
+    _name.clear();
+    _phone.clear();
+    if (mounted) _message('تم إضافة العميل.');
+  }
+
+  void _message(String text) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final customers = widget.user.isAdmin
+        ? widget.store.customers
+        : widget.store.customers
+            .where((item) => item['ownerId'] == widget.user.id)
+            .toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('العملاء والحسابات')),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () {
+          showModalBottomSheet<void>(
+            context: context,
+            isScrollControlled: true,
+            builder: (sheetContext) => Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                16,
+                16,
+                MediaQuery.of(sheetContext).viewInsets.bottom + 16,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'عميل جديد',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _name,
+                    decoration: const InputDecoration(
+                      labelText: 'اسم العميل',
+                      prefixIcon: Icon(Icons.person_outline),
+                    ),
+                  ),
+                  TextField(
+                    controller: _phone,
+                    keyboardType: TextInputType.phone,
+                    decoration: const InputDecoration(
+                      labelText: 'رقم الجوال',
+                      prefixIcon: Icon(Icons.phone_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () async {
+                        await _addCustomer();
+                        if (sheetContext.mounted) {
+                          Navigator.of(sheetContext).pop();
+                        }
+                      },
+                      child: const Text('حفظ العميل'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+        icon: const Icon(Icons.person_add_alt_1),
+        label: const Text('عميل جديد'),
+      ),
+      body: customers.isEmpty
+          ? const Center(child: Text('لا يوجد عملاء مسجلون'))
+          : ListView.builder(
+              padding: const EdgeInsets.all(10),
+              itemCount: customers.length,
+              itemBuilder: (context, index) {
+                final customer = customers[index];
+                final balances = _currencies.keys
+                    .map(
+                      (currency) =>
+                          '$currency ${_formatNumber(widget.store.customerBalance(customer['id'] as String, currency))}',
+                    )
+                    .join(' · ');
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: ListTile(
+                    leading: const CircleAvatar(
+                      backgroundColor: Color(0xFFEAF2F8),
+                      foregroundColor: _blue,
+                      child: Icon(Icons.person_outline),
+                    ),
+                    title: Text(
+                      customer['name'] as String? ?? '',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    subtitle: Text(
+                      '${customer['phone']} · $balances',
+                    ),
+                    trailing: const Icon(Icons.chevron_left),
+                    onTap: () => Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => CustomerStatementScreen(
+                          store: widget.store,
+                          user: widget.user,
+                          customer: customer,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+
+class CustomerStatementScreen extends StatefulWidget {
+  const CustomerStatementScreen({
+    super.key,
+    required this.store,
+    required this.user,
+    required this.customer,
+  });
+
+  final BusinessData store;
+  final BusinessUser user;
+  final Map<String, dynamic> customer;
+
+  @override
+  State<CustomerStatementScreen> createState() =>
+      _CustomerStatementScreenState();
+}
+
+class _CustomerStatementScreenState extends State<CustomerStatementScreen> {
+  final _amount = TextEditingController();
+  final _description = TextEditingController();
+  String _currency = 'YER_OLD';
+  String _type = 'debit';
+
+  @override
+  void dispose() {
+    _amount.dispose();
+    _description.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final amount = double.tryParse(_amount.text);
+    if (amount == null || amount <= 0) {
+      _message('أدخل مبلغًا موجبًا.');
+      return;
+    }
+    final signed = _type == 'debit' ? amount : -amount;
+    await widget.store.addAccountEntry({
+      'id': 'account-${DateTime.now().microsecondsSinceEpoch}',
+      'number': '${widget.user.id}-AC-${DateTime.now().millisecondsSinceEpoch}',
+      'customerId': widget.customer['id'],
+      'customerName': widget.customer['name'],
+      'userId': widget.user.id,
+      'userName': widget.user.name,
+      'warehouse': widget.user.warehouse,
+      'cashbox': widget.user.cashbox,
+      'createdAt': DateTime.now().toIso8601String(),
+      'amount': signed,
+      'currency': _currency,
+      'description': _description.text.trim().isEmpty
+          ? (_type == 'debit' ? 'مدين' : 'تسوية دائن')
+          : _description.text.trim(),
+    });
+    _amount.clear();
+    _description.clear();
+    if (mounted) _message('تم حفظ حركة الحساب.');
+  }
+
+  void _message(String text) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final customerId = widget.customer['id'] as String;
+    final entries = widget.store.accounts
+        .where((item) => item['customerId'] == customerId)
+        .toList();
+    final balance = widget.store.customerBalance(customerId, _currency);
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.customer['name'] as String? ?? 'كشف الحساب'),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(12),
+        children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SegmentedButton<String>(
+                    segments: const [
+                      ButtonSegment(value: 'debit', label: Text('مدين')),
+                      ButtonSegment(value: 'credit', label: Text('تسوية دائن')),
+                    ],
+                    selected: {_type},
+                    onSelectionChanged: (value) =>
+                        setState(() => _type = value.first),
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    value: _currency,
+                    decoration: const InputDecoration(labelText: 'العملة'),
+                    items: _currencyItems(),
+                    onChanged: (value) =>
+                        setState(() => _currency = value ?? _currency),
+                  ),
+                  _numberField(_amount, 'المبلغ'),
+                  TextField(
+                    controller: _description,
+                    decoration: const InputDecoration(labelText: 'البيان'),
+                  ),
+                  const SizedBox(height: 8),
+                  FilledButton(
+                    onPressed: _save,
+                    child: const Text('حفظ حركة الحساب'),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'الرصيد الحالي: ${_formatNumber(balance)} $_currency',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: _blue,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          for (final entry in entries)
+            Card(
+              child: ListTile(
+                title: Text(entry['description'] as String? ?? ''),
+                subtitle: Text(
+                  '${_dateText(entry['createdAt'] as String? ?? '')} · ${entry['currency']}',
+                ),
+                trailing: Text(
+                  _formatNumber((entry['amount'] as num).toDouble()),
+                  style: TextStyle(
+                    color: (entry['amount'] as num).toDouble() >= 0
+                        ? Colors.red.shade700
+                        : Colors.green.shade700,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class CashboxesScreen extends StatelessWidget {
   const CashboxesScreen({super.key, required this.store, required this.user});
 
@@ -2700,6 +3342,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
             },
             icon: const Icon(Icons.sync),
             label: const Text('مزامنة الآن'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: () async {
+              try {
+                await widget.store.exportBackup();
+                if (mounted) {
+                  _message('تم تجهيز النسخة الاحتياطية للمشاركة.');
+                }
+              } catch (error) {
+                if (mounted) _message('تعذر تصدير النسخة: $error');
+              }
+            },
+            icon: const Icon(Icons.backup_outlined),
+            label: const Text('تصدير نسخة احتياطية V18'),
           ),
         ],
       ),
